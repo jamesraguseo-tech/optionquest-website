@@ -294,8 +294,169 @@ await runAsyncTest('publish-challenge rejects unauthorized requests (401) and ac
     getRes
   );
   assert.strictEqual(getRes.statusCode, 200);
-  assert.ok(getRes.headers['Cache-Control'].includes('s-maxage=3600'), 'Must include s-maxage=3600 Edge cache header');
+  assert.ok(getRes.headers['Cache-Control'].includes('s-maxage=300'), 'Must include s-maxage=300 Edge cache header');
   assert.strictEqual(getRes.body.challenges[0].id, 'challenge_silicon_volatility_w2');
+});
+
+await runAsyncTest('publish-challenge merges evergreen defaults without displacing them', async () => {
+  process.env.CRON_SECRET = 'bundle5_cron_secret_test';
+  const mockRedis = createMockRedis();
+
+  const pubRes = createMockRes();
+  await publishChallengeHandler(
+    {
+      method: 'POST',
+      headers: { authorization: 'Bearer bundle5_cron_secret_test' },
+      body: {
+        id: 'challenge_custom_weekly',
+        title: 'Custom Weekly Quest',
+        description: 'Execute 3 disciplined trades this week',
+        category: 'risk',
+        progress_metric: 'disciplined_sizing',
+        target: 3,
+        xp_reward: 300,
+        coin_reward: 400,
+        priority: 1,
+      },
+      _mockRedis: mockRedis,
+    },
+    pubRes
+  );
+  assert.strictEqual(pubRes.statusCode, 200);
+
+  const getRes = createMockRes();
+  await challengesHandler(
+    { method: 'GET', headers: {}, _mockRedis: mockRedis },
+    getRes
+  );
+  assert.strictEqual(getRes.statusCode, 200);
+  const ids = getRes.body.challenges.map((c) => c.id);
+  assert.deepStrictEqual(ids, [
+    'challenge_custom_weekly',
+    'challenge_lessons',
+    'challenge_risk_management',
+  ]);
+});
+
+await runAsyncTest('publish-challenge rejects unsupported metrics with HTTP 400', async () => {
+  process.env.CRON_SECRET = 'bundle5_cron_secret_test';
+  const mockRedis = createMockRedis();
+
+  for (const unsupportedMetric of ['spreads_traded', 'profit_target_taken']) {
+    const res = createMockRes();
+    await publishChallengeHandler(
+      {
+        method: 'POST',
+        headers: { authorization: 'Bearer bundle5_cron_secret_test' },
+        body: {
+          id: `challenge_bad_${unsupportedMetric}`,
+          title: 'Unsupported Metric Challenge',
+          description: 'Should be rejected by backend metric validation',
+          category: 'performance',
+          progress_metric: unsupportedMetric,
+          target: 2,
+        },
+        _mockRedis: mockRedis,
+      },
+      res
+    );
+    assert.strictEqual(res.statusCode, 400, `Expected 400 for metric ${unsupportedMetric}`);
+    assert.ok(
+      res.body.error && res.body.error.includes(unsupportedMetric),
+      `Error message must mention unsupported metric ${unsupportedMetric}`
+    );
+  }
+});
+
+await runAsyncTest('expiring a published challenge does not resurrect via active_challenge fallback and restores defaults', async () => {
+  process.env.CRON_SECRET = 'bundle5_cron_secret_test';
+  const mockRedis = createMockRedis();
+
+  // 1. Publish active challenge
+  const pubRes = createMockRes();
+  await publishChallengeHandler(
+    {
+      method: 'POST',
+      headers: { authorization: 'Bearer bundle5_cron_secret_test' },
+      body: {
+        id: 'challenge_temp_liveops',
+        title: 'Temporary LiveOps Test',
+        description: 'Active briefly for LiveOps verification',
+        category: 'risk',
+        progress_metric: 'trades_executed',
+        target: 1,
+        priority: 1,
+      },
+      _mockRedis: mockRedis,
+    },
+    pubRes
+  );
+  assert.strictEqual(pubRes.statusCode, 200);
+
+  // 2. Re-publish same challenge with past active_until to expire it
+  const expireRes = createMockRes();
+  await publishChallengeHandler(
+    {
+      method: 'POST',
+      headers: { authorization: 'Bearer bundle5_cron_secret_test' },
+      body: {
+        id: 'challenge_temp_liveops',
+        title: 'Temporary LiveOps Test',
+        description: 'Expired test entry',
+        category: 'risk',
+        progress_metric: 'trades_executed',
+        target: 1,
+        active_from: '2025-01-01T00:00:00Z',
+        active_until: '2025-01-02T00:00:00Z',
+        priority: 1,
+      },
+      _mockRedis: mockRedis,
+    },
+    expireRes
+  );
+  assert.strictEqual(expireRes.statusCode, 200);
+
+  // Also test stale fallback resilience: even if active_challenge had an expired entry directly
+  await mockRedis.set(
+    'active_challenge',
+    JSON.stringify([
+      {
+        id: 'challenge_stale_fallback',
+        title: 'Stale Fallback',
+        description: 'Expired fallback entry',
+        active_from: '2025-01-01T00:00:00Z',
+        active_until: '2025-01-02T00:00:00Z',
+      },
+    ])
+  );
+
+  // 3. GET /api/challenges must restore default 3 challenges and exclude expired ones
+  const getRes = createMockRes();
+  await challengesHandler(
+    { method: 'GET', headers: {}, _mockRedis: mockRedis },
+    getRes
+  );
+  assert.strictEqual(getRes.statusCode, 200);
+  const ids = getRes.body.challenges.map((c) => c.id);
+  assert.deepStrictEqual(ids, [
+    'challenge_silicon_volatility_w2',
+    'challenge_lessons',
+    'challenge_risk_management',
+  ]);
+});
+
+await runAsyncTest('GET /api/challenges sets Cache-Control to s-maxage=300, stale-while-revalidate=600', async () => {
+  const mockRedis = createMockRedis();
+  const getRes = createMockRes();
+  await challengesHandler(
+    { method: 'GET', headers: {}, _mockRedis: mockRedis },
+    getRes
+  );
+  assert.strictEqual(getRes.statusCode, 200);
+  assert.strictEqual(
+    getRes.headers['Cache-Control'],
+    'public, s-maxage=300, stale-while-revalidate=600'
+  );
 });
 
 await runAsyncTest('user-trades enforces deviceToken ownership (403 on mismatch), sanitizes fields, and caps at 5 trades', async () => {
