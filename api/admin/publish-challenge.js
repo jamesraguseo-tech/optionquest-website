@@ -17,26 +17,38 @@ const ALLOWED_METRICS = new Set([
   'risk_managed',
   'trades_executed',
   'lessons_completed',
-  'spreads_traded',
-  'profit_target_taken',
 ]);
 
 function sanitizeChallenge(raw) {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object') {
+    return { error: 'Invalid challenge payload: missing or malformed required fields' };
+  }
 
   const id = typeof raw.id === 'string' ? raw.id.trim().substring(0, 64) : '';
   const title = typeof raw.title === 'string' ? raw.title.trim().substring(0, 80) : '';
   const description = typeof raw.description === 'string' ? raw.description.trim().substring(0, 240) : '';
 
-  if (!id || !title || !description) return null;
-  if (!/^[a-zA-Z0-9_-]+$/.test(id)) return null;
+  if (!id || !title || !description) {
+    return { error: 'Invalid challenge payload: missing or malformed required fields' };
+  }
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+    return { error: `Invalid challenge id "${id}": only alphanumeric, underscore, and hyphen allowed` };
+  }
 
   const category = ALLOWED_CATEGORIES.has(String(raw.category).toLowerCase())
     ? String(raw.category).toLowerCase()
     : 'risk';
-  const progressMetric = ALLOWED_METRICS.has(String(raw.progress_metric))
-    ? String(raw.progress_metric)
-    : 'disciplined_sizing';
+
+  let progressMetric = 'disciplined_sizing';
+  if (raw.progress_metric !== undefined && raw.progress_metric !== null && String(raw.progress_metric).trim() !== '') {
+    const candidate = String(raw.progress_metric).trim();
+    if (!ALLOWED_METRICS.has(candidate)) {
+      return {
+        error: `Unsupported progress_metric "${candidate}". Allowed metrics: ${Array.from(ALLOWED_METRICS).join(', ')}`,
+      };
+    }
+    progressMetric = candidate;
+  }
 
   const target = Math.max(1, Math.min(100, parseInt(raw.target, 10) || 2));
   const xpReward = Math.max(10, Math.min(10000, parseInt(raw.xp_reward ?? raw.xpReward, 10) || 200));
@@ -54,17 +66,19 @@ function sanitizeChallenge(raw) {
     : sevenDaysIso;
 
   return {
-    id,
-    title,
-    description,
-    category,
-    progress_metric: progressMetric,
-    target,
-    xp_reward: xpReward,
-    coin_reward: coinReward,
-    active_from: activeFrom,
-    active_until: activeUntil,
-    priority,
+    challenge: {
+      id,
+      title,
+      description,
+      category,
+      progress_metric: progressMetric,
+      target,
+      xp_reward: xpReward,
+      coin_reward: coinReward,
+      active_from: activeFrom,
+      active_until: activeUntil,
+      priority,
+    },
   };
 }
 
@@ -86,7 +100,14 @@ export default async function handler(req, res) {
 
   const body = req.body || {};
   const rawList = Array.isArray(body.challenges) ? body.challenges : [body.challenge || body];
-  const sanitizedList = rawList.map(sanitizeChallenge).filter(Boolean);
+  const sanitizedList = [];
+  for (const raw of rawList) {
+    const result = sanitizeChallenge(raw);
+    if (result.error) {
+      return res.status(400).json({ error: result.error });
+    }
+    sanitizedList.push(result.challenge);
+  }
 
   if (sanitizedList.length === 0) {
     return res.status(400).json({ error: 'Invalid challenge payload: missing or malformed required fields' });
@@ -99,8 +120,20 @@ export default async function handler(req, res) {
       await client.hset('challenges:schedule', challenge.id, JSON.stringify(challenge));
     }
 
-    // Also update the active_challenge pointer with the primary challenge
-    await client.set('active_challenge', JSON.stringify(sanitizedList));
+    // Update the active_challenge fallback pointer with non-expired challenges only
+    const nowMs = Date.now();
+    const activeItems = sanitizedList.filter((c) => {
+      const untilMs = Date.parse(c.active_until);
+      return isNaN(untilMs) || untilMs >= nowMs;
+    });
+
+    if (activeItems.length > 0) {
+      await client.set('active_challenge', JSON.stringify(activeItems));
+    } else if (typeof client.del === 'function') {
+      await client.del('active_challenge');
+    } else {
+      await client.set('active_challenge', '[]');
+    }
 
     return res.status(200).json({
       success: true,
